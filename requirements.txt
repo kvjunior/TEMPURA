@@ -1,0 +1,13 @@
+# Core
+numpy>=1.24
+torch>=2.0            # match your CUDA build; this code was verified on torch 2.x
+pyyaml>=6.0
+matplotlib>=3.6       # figure generation (experiments.py --experiment figures)
+
+# Graph neural network operators.
+# These MUST match your installed torch + CUDA. Install from the matching PyG wheel
+# index, e.g.:
+#   pip install torch-scatter torch-geometric \
+#     -f https://data.pyg.org/whl/torch-<VERSION>+<CUDA>.html
+torch-scatter
+torch-geometric

@@ -1,0 +1,887 @@
+# ============================================================================
+# TEMPURA: Temporal Privacy-Aware Graph Learning with Provable
+# Federated Aggregation — CAMERA-READY CONFIGURATION (TKDE Major Revision)
+# ============================================================================
+# Usage:
+#   python experiments.py --config config.yaml --experiment all
+#   python experiments.py --config config.yaml --experiment standard --dataset ethereum_s
+#
+# This file is the single source of truth for every experiment in the paper.
+# Every key below is either (a) read by the released code, or (b) marked
+# [REQUIRES CODE CHANGE <n>] and paired with the revision-contract item of the
+# same number. Keys that no module read have been removed (they documented
+# unimplemented features and would invite reviewer questions).
+# ============================================================================
+#
+# ----------------------------------------------------------------------------
+# REVISION CONTRACT — code changes this configuration assumes.
+# Running this config against the PREVIOUS code is not valid; each item names
+# the file to be patched. (These are the next files we fix, in this order.)
+# ----------------------------------------------------------------------------
+#  C1  federated.py  Fold the TNP RDP curve into the server ledger
+#                    (FederatedServer.account_external_rdp is now CALLED), and
+#                    calibrate TNP and the federated mechanism to their budget
+#                    SHARES (privacy.budget_allocation.tnp_fraction_of_training),
+#                    not each to the full budget.
+#  C2  federated.py  Re-clip the TRANSMITTED update to the clip bound C after
+#                    compression + error feedback (compression.post_compression_clip).
+#                    Without this, error feedback voids the DP sensitivity bound.
+#  C3  federated.py  Server noise sensitivity = edge_adjacency_factor (2.0) ×
+#                    trimmed-mean factor × C / m, and the clip-count query is
+#                    accounted SEPARATELY (rho(z_delta) + rho(sigma_b)), exactly
+#                    as Appendix D states.
+#  C4  federated.py  Freeze the trimming fraction at aggregation.trimming_fraction
+#                    whenever DP is enabled (freeze_trimming_under_dp), and derive
+#                    trimmed_sensitivity_factor = 1/(1 - 2*beta) automatically
+#                    when the key is null.
+#  C5  federated.py  Under DP, client selection is FORCED to uniform without
+#                    replacement (data-dependent entropy/reputation weighting
+#                    has no sensitivity analysis and voids amplification);
+#                    the accountant uses q = m/K at INTEGER RDP orders (the
+#                    non-integer surrogate is not an upper bound).
+#  C6  federated.py  FederatedClient.evaluate feeds the model the SAME inputs as
+#                    training (edge_sequences, sequence_lengths, node_timestamps)
+#                    via train.py:_extract_graph_batch.
+#  C7  models.py     privacy.tnp.composition_steps: null now means "computed from
+#                    the ACTUAL number of noise applications" (loader lengths ×
+#                    local epochs × rounds; centralized: epochs), passed in by the
+#                    orchestrator/trainer — not the rounds×epochs guess.
+#  C8  models.py     comparison.standard_gaussian.global_sensitivity: true is
+#                    honored inside TNP: constant per-node noise scale
+#                    B × D_max × nu (a true global-sensitivity Gaussian arm),
+#                    replacing the decay_alpha=0 hack in experiments.py.
+#  C9  models.py     Guard edge-empty batches in MultiScaleTemporalAttention
+#                    (timestamps.max() crash), validate temporal_encoding
+#                    dim >= 2*num_frequency_bands, remove the unused
+#                    admissible_alpha constant.
+#  C10 data.py       Edge sequences are built PER SPLIT from that split's visible
+#                    edges and PER CLIENT from the client's induced subgraph
+#                    (fixes future-information leakage into training and
+#                    cross-organization leakage under the ownership partition).
+#  C11 data.py       Guard empty-client statistics in DirichletPartitioner
+#                    (client_ts.min() on zero-size array).
+#  C12 train.py      The decision threshold is selected on the VALIDATION split
+#                    and FROZEN for the test split (the current code re-tunes it
+#                    on whichever split it evaluates, inflating test F1).
+#  C13 experiments.py Every result dict is stamped with the pipeline's
+#                    is_synthetic flag (the response letter promises this).
+# ----------------------------------------------------------------------------
+
+
+# ===================
+# Section 1: Hardware
+# ===================
+# Honest scope: multi-GPU use in this codebase is (a) a primary device for
+# centralized training and (b) round-robin placement of federated clients over
+# the GPU list. There is no DataParallel/DDP wrapper; keys that suggested one
+# have been removed.
+hardware:
+  gpus: [0, 1, 2, 3]                 # Federated clients are placed round-robin
+  primary_gpu: 0                     # Device for centralized training / engine
+
+  mixed_precision: true              # AMP autocast in the centralized Trainer.
+                                     # TNP noise is drawn in the embedding dtype;
+                                     # scales at small epsilon are O(10^2-10^3),
+                                     # well inside fp16 range.
+  gradient_checkpointing: true       # Recompute activations (models.py)
+  empty_cache_frequency: 10          # torch.cuda.empty_cache() every N batches
+
+  # Automatic batch-size backoff on OOM (centralized Trainer only).
+  auto_batch_size:
+    enabled: true
+    initial_batch_size: 512
+    min_batch_size: 32
+    reduction_factor: 0.5
+
+
+# ====================
+# Section 2: Datasets
+# ====================
+# DATA INTEGRITY SAFEGUARD
+#   Real dataset files (raw/edges.csv, raw/nodes.csv) are REQUIRED. If they are
+#   missing the pipeline raises a hard error rather than silently generating
+#   random-label placeholder data. Synthetic data is OPT-IN only, for code
+#   smoke tests, and is flagged (is_synthetic) in statistics and — with C13 —
+#   in every result dictionary.
+#
+# IMPORTANT (pre-submission checklist): num_nodes / num_edges / fraud_ratio
+#   below are DOCUMENTATION and synthetic-generation caps; the true statistics
+#   are computed from the loaded files at run time. Before resubmission,
+#   reconcile these numbers, the run-time statistics, and Table 1 of the
+#   manuscript against the verified raw files. Reviewers can and will check
+#   the Bitcoin figures against the published BitcoinHeist statistics.
+data:
+  allow_synthetic: false             # MUST stay false for any reported result.
+                                     # Per-dataset override: datasets.<name>.allow_synthetic
+
+datasets:
+  ethereum_s:
+    name: "Ethereum-S"
+    path: "data/ethereum_s"
+    description: "Concentrated illicit address clusters from validated reports"
+    source: "Wu et al. 2021 + Etherscan label cloud"
+    num_nodes: 1_300_000
+    num_edges: 6_800_000
+    fraud_ratio: 0.021
+    temporal_range: ["2020-01-01", "2020-06-30"]
+    edge_features_dim: 8
+    node_features_dim: 16
+
+  ethereum_p:
+    name: "Ethereum-P"
+    path: "data/ethereum_p"
+    description: "Phishing scam addresses from verified Etherscan labels"
+    source: "Chen et al. 2021 + Etherscan"
+    num_nodes: 3_000_000
+    num_edges: 13_500_000
+    fraud_ratio: 0.015
+    temporal_range: ["2019-01-01", "2021-12-31"]
+    edge_features_dim: 8
+    node_features_dim: 16
+
+  bitcoin_m:
+    name: "Bitcoin-M"
+    path: "data/bitcoin_m"
+    description: "Medium-scale Bitcoin subset for mixing service detection"
+    source: "BitcoinHeist (Akcora et al. 2020) + WalletExplorer"
+    num_nodes: 2_500_000
+    num_edges: 14_000_000
+    fraud_ratio: 0.018
+    temporal_range: ["2015-01-01", "2015-09-30"]
+    edge_features_dim: 6
+    node_features_dim: 12
+
+  bitcoin_l:
+    name: "Bitcoin-L"
+    path: "data/bitcoin_l"
+    description: "Full-scale Bitcoin transactions with ransomware + laundering labels"
+    source: "BitcoinHeist (Akcora et al. 2020) + WalletExplorer + law enforcement"
+    num_nodes: 20_000_000            # <-- VERIFY against the raw files (see note above)
+    num_edges: 203_000_000           # <-- VERIFY against the raw files (see note above)
+    fraud_ratio: 0.012
+    temporal_range: ["2015-06-01", "2015-09-30"]
+    edge_features_dim: 6
+    node_features_dim: 12
+    requires_sharding: true          # Engine shards this graph across GPUs
+
+
+# ==============================
+# Section 3: Data Preprocessing
+# ==============================
+preprocessing:
+  # Temporal split ONLY (no random split): prevents future-information leakage.
+  split:
+    method: "temporal"
+    train_ratio: 0.70
+    val_ratio: 0.15
+    test_ratio: 0.15
+
+  # Feature normalization. fit_on: "train" is part of the leakage protocol:
+  # normalizers are fit on the training split only and applied frozen to
+  # val/test (audited together with C10).
+  normalization:
+    node_features: "standard"
+    edge_features: "standard"
+    temporal_features: "min_max"
+    fit_on: "train"
+
+  # Per-node edge sequences for the SequenceEncoder.
+  # [REQUIRES CODE CHANGE C10] Sequences are built per SPLIT from that split's
+  # visible edges, and per CLIENT from the client's induced subgraph. Building
+  # them once on the full graph (previous behaviour) leaked (a) val/test-period
+  # transactions into training and (b) hidden cross-organization transactions
+  # into the ownership-partition experiment.
+  edge_sequences:
+    max_seq_length: 50
+    direction: "both"                # incoming + outgoing transactions
+    sort_by: "timestamp"
+    padding: "zero"
+    cache_to_disk: true
+    cache_dir: "data/cache/sequences"
+    num_workers: 16
+
+
+# ========================================
+# Section 4: Model Architecture (ATDL)
+# Contribution 3: Adaptive Temporal
+# Discrepancy Learning
+# ========================================
+model:
+  name: "TEMPURA"
+
+  input_projection:
+    node_input_dim: null             # Auto-detected from the dataset
+    edge_input_dim: null             # Auto-detected from the dataset
+    projection_dim: 256
+    activation: "gelu"
+    dropout: 0.1
+
+  sequence_encoder:
+    type: "gru"
+    input_dim: null                  # Auto-detected from edge_features_dim
+    hidden_dim: 128
+    num_layers: 2
+    dropout: 0.1
+    bidirectional: false
+    max_seq_length: 50
+    cache_size: 100_000              # LRU cache of node hidden states (streaming)
+
+  # Constraint: dim >= 2 * num_frequency_bands (sin+cos features; the remainder
+  # is a learned projection). [C9 adds the explicit validation.]
+  temporal_encoding:
+    dim: 64
+    num_frequency_bands: 16
+    learnable: true
+    max_period: 86400                # 1 day (seconds)
+    min_period: 1
+
+  # Multi-scale temporal attention: each head group operates at one resolution.
+  # Fraud manifests at different scales (flash loans: seconds; pump-and-dump:
+  # minutes; layering: hours; long-term laundering: days).
+  temporal_attention:
+    hidden_dim: 256
+    num_heads: 8
+    temporal_scales: [60, 300, 3600, 86400]
+    heads_per_scale: 2
+    scale_fusion: "learned_gate"
+    dropout: 0.1
+    attention_dropout: 0.05
+    use_relative_encoding: true
+    temperature: 1.0
+
+  # Discrepancy-aware message passing:
+  # m_{u->v} = MLP([h_u; h_v; h_u - h_v; h_u ⊙ h_v; e_uv])
+  discrepancy_gnn:
+    hidden_dim: 256
+    num_layers: 3
+    num_heads: 4
+    discrepancy_type: "bidirectional"
+    discrepancy_features: ["subtract", "element_multiply", "absolute_diff"]
+    aggregation: "attention_weighted"
+    residual: true
+    layer_norm: true
+    dropout: 0.15
+    message_dropout: 0.1
+    jk_connection: "last"
+
+  classifier:
+    hidden_dims: [256, 128, 64]
+    dropout: 0.3
+    activation: "gelu"
+    batch_norm: false
+    layer_norm: true
+    output_dim: 2
+
+
+# ========================================
+# Section 5: Privacy (TNP + accounting)
+# Contribution 1: TNP Mechanism
+# ========================================
+# ---------------------------------------------------------------------------
+# CLAIM SCOPE (must match the manuscript and Appendix; do not overstate):
+#   Adjacency unit: ONE transaction (edge-level add/remove), Appendix A.
+#   * FEDERATED runs: one Renyi ledger composes (i) the per-step TNP embedding
+#     noise and (ii) the per-round noised, clipped, trimmed model update
+#     (sensitivity edge_adjacency_factor * eta * C / m). The reported
+#     (epsilon, delta) bounds the FULL transcript an observer of the training
+#     sees (embeddings + updates) under edge-level adjacency. In addition, the
+#     server mechanism ALONE gives client-level DP for the released model at
+#     its budget share (report both numbers).
+#   * CENTRALIZED privacy sweep: the guarantee covers the RELEASED NOISED
+#     EMBEDDINGS per step (edge-level). It does NOT make the trained weights
+#     differentially private — gradients flow through the un-noised encoder —
+#     and the manuscript must say so. Model-level DP in this paper comes from
+#     the federated mechanism.
+#   * Inference: the federated model is already DP, so inference on it is
+#     post-processing and consumes NO budget; hence training_fraction = 1.0
+#     below is the formally correct allocation (see budget_allocation).
+# ---------------------------------------------------------------------------
+privacy:
+  tnp:
+    enabled: true
+    epsilon_total: 1.0               # Total (eps, delta) budget for the JOINT
+    delta: 1.0e-5                    #   ledger (TNP ⊕ federated update), over all
+                                     #   composed applications. NOTE: report delta
+                                     #   alongside dataset size; for the largest
+                                     #   graphs a smaller delta (1e-7 .. 1e-9) is
+                                     #   the defensible choice — sweep if needed.
+
+    # --- Temporal decay (the TNP novelty) ---
+    decay_alpha: 0.1
+    # Noise reduction vs the standard (global-sensitivity) Gaussian mechanism:
+    #   S_temporal = sum_{k=0}^{W-1} e^{-alpha k} = (1 - e^{-alpha W}) / (1 - e^{-alpha})
+    #   rho (sigma ratio) = S_temporal / W;  reduction = (1 - rho) * 100 %.
+    # alpha=0.1, W=50:  S_temporal ~= 10.438,  rho ~= 0.209  ->  ~79.1% reduction
+    # (~4.79x lower sigma). 10.438 is the SUM, not a factor; never quote
+    # "90.4%" or "NRF = 10.43". (Appendix F; plot_noise_reduction_factor.)
+
+    # --- Sensitivity model ---
+    # Noise is calibrated to the beta-SMOOTH upper bound on the temporal
+    # neighborhood mass (Nissim, Raskhodnikova & Smith 2007), closed form in
+    # Appendix B — never to the raw local sensitivity, which leaks.
+    # [REQUIRES CODE CHANGE C8] Mechanism arm (both add Gaussian noise):
+    #   "tnp"               — per-node scale B * S*_beta(v,t) * nu (the paper's
+    #                         contribution).
+    #   "standard_gaussian" — CONSTANT per-node scale B * D_max * nu: the true
+    #                         global-sensitivity baseline for the comparison
+    #                         experiments. (The old decay_alpha=0 emulation was
+    #                         still degree-dependent and understated it.)
+    noise_mechanism: "tnp"
+    smooth_beta: null                # null -> eps_tnp_share / (2 ln(1/delta)),
+                                     #   where eps_tnp_share is TNP's split of the
+                                     #   training budget (see budget_allocation).
+                                     #   beta must satisfy the admissibility bound
+                                     #   of Appendix B (Lemma B.1); the realized
+                                     #   beta is reported with every run.
+    max_degree: 64                   # D_max: per-node cap (keep the D_max most
+                                     #   recent incident edges). REQUIRED for the
+                                     #   multi-layer bound (Appendix C; Chien et
+                                     #   al. 2023; DPAR 2024).
+    embedding_sensitivity: 1.0       # B: per-edge L2 influence bound on a node
+                                     #   embedding (Appendix C, Assumption A1-A3).
+                                     #   B = 1.0 is an ASSUMPTION unless the
+                                     #   encoder enforces the message-norm clamp;
+                                     #   state it as such in Section IV.
+
+    # --- Composition over training ---
+    # TNP perturbs embeddings on EVERY training step; the per-step multiplier nu
+    # is calibrated so all applications compose (via RDP) to TNP's budget share,
+    # and the resulting RDP curve is folded into the server ledger [C1].
+    composition_steps: null          # [REQUIRES CODE CHANGE C7] null -> computed
+                                     #   from the ACTUAL number of noise
+                                     #   applications: centralized = epochs;
+                                     #   federated = rounds x local_epochs x
+                                     #   (batches per client per epoch).
+    noise_multiplier: null           # null -> auto-calibrate from
+                                     #   (eps share, delta, composition_steps).
+
+    # --- Server-side DP clipping (Andrew et al., NeurIPS 2021) ---
+    # These parameterize the PRIVATE adaptive clip of the federated update:
+    # clients report a clipped update + a below-threshold bit; the bound is
+    # updated geometrically from the NOISED count. The model's internal
+    # gradient-norm clip (training.standard.gradient_clip_norm and the local
+    # federated clip) is training-stability only and never sets the DP scale.
+    clipping_strategy: "private_quantile"   # "private_quantile" | "fixed"
+    clipping_quantile: 0.95          # gamma: target below-threshold fraction
+    clipping_init: 1.0               # C_0
+    clipping_lr: 0.2                 # eta_C (Andrew et al. default)
+    clipping_min: 0.1
+    clipping_max: 10.0
+
+  # --- Renyi DP accounting ---
+  rdp:
+    # Orders for the plain-Gaussian ledger (exact at all real orders > 1).
+    # [C5] When subsampling amplification is active (uniform client selection),
+    # the accountant restricts itself to the INTEGER orders in this list — the
+    # non-integer subsampled surrogate is not a valid upper bound.
+    orders: [1.5, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64,
+             96, 128, 256, 512, 1024, 2048, 4096]
+    # Conversion: eps = min over orders of [ rho(order) + ln(1/delta)/(order-1) ].
+    # A PRV/numerical accountant (Gopi et al. 2021) may replace this for the
+    # camera-ready numbers; the interface is accountant-agnostic.
+
+  # --- Privacy budget allocation ---
+  # [REQUIRES CODE CHANGE C1] Decisions and rationale:
+  #   * training_fraction = 1.0: the federated model is DP, so inference is
+  #     post-processing (epsilon_inference = 0 is the formally correct
+  #     statement — the previous 0.85/0.15 split was never consumed by any
+  #     mechanism and has been removed as decorative). Report this reasoning
+  #     in the response to R2's allocation question.
+  #   * tnp_fraction_of_training splits the training budget between the two
+  #     composed mechanisms: eps_TNP = f * eps_train, eps_fed = (1-f) * eps_train.
+  #     Each is calibrated to its share; the ledger then reports the REALIZED
+  #     joint epsilon (<= eps_train, since joint RDP conversion is tighter than
+  #     summing). 0.5 is the default; sweep and report if time permits.
+  budget_allocation:
+    training_fraction: 1.0
+    inference_fraction: 0.0
+    tnp_fraction_of_training: 0.5
+
+  # --- Comparison arm for the privacy experiment ---
+  # [REQUIRES CODE CHANGE C8] The baseline is a TRUE global-sensitivity
+  # Gaussian: constant per-node scale B * D_max * nu (no smoothing needed —
+  # the scale is data-independent). This replaces the previous decay_alpha=0
+  # hack, which still produced degree-dependent (i.e., local) noise and was
+  # therefore neither "standard" nor "global".
+  comparison:
+    standard_gaussian:
+      global_sensitivity: true
+
+
+# ========================================
+# Section 6: Federated Learning (PRFGA)
+# Contribution 2: Provably Robust Federated
+# Graph Aggregation
+# ========================================
+federated:
+  num_clients: 10
+  num_rounds: 50
+  local_epochs: 3
+  client_fraction: 0.8
+
+  # --- Partitioning ---
+  # "dirichlet": standard label-skew simulation (kept for the conventional
+  #              non-IID comparison and the ablations).
+  # "ownership": REALISTIC cross-silo partition (Reviewers 1/2): organizations
+  #              assigned by connectivity; edges spanning two organizations are
+  #              HIDDEN from every client (induced-subgraph batching). The
+  #              partitioner reports hidden-edge count and edge-cut ratio.
+  #              With C10, per-client sequences are rebuilt from the induced
+  #              subgraph so hidden edges do not leak through node features.
+  partitioning:
+    method: "dirichlet"              # "dirichlet" | "ownership"
+    alpha: 0.5                       # Dirichlet concentration (0.1 extreme .. inf IID)
+    min_samples_per_client: 100
+    temporal_aware: true
+    balance_factor: 0.1              # Dirichlet size-imbalance cap
+    balance_tolerance: 0.2           # Ownership segment tolerance
+
+  # --- PRFGA aggregation ---
+  aggregation:
+    method: "coordinate_trimmed_mean"
+    trimming_fraction: 0.1           # beta trimmed from each tail
+    adaptive_trimming: true          # beta tracks the detected Byzantine fraction
+    adaptive_margin: 0.05
+    max_trimming_fraction: 0.4
+    # [REQUIRES CODE CHANGE C4] DP correctness of the trimmed estimator:
+    # when DP is enabled, beta is FROZEN at trimming_fraction (adaptive
+    # trimming stays available for the robustness-only experiments, where DP
+    # noise is off by design), and the per-client sensitivity is inflated by
+    # 1/(1 - 2*beta). null -> that factor is derived automatically (= 1.25 at
+    # beta = 0.1); the derivation is Appendix E.
+    freeze_trimming_under_dp: true
+    trimmed_sensitivity_factor: null
+    # [REQUIRES CODE CHANGE C3] Adjacency consistency: the paper's privacy unit
+    # is ONE EDGE; an edge edit REPLACES one client's (clipped) update, so the
+    # mean moves by up to 2C/m, not C/m. This factor makes the server noise
+    # match Appendix A's adjacency definition.
+    edge_adjacency_factor: 2.0
+
+    # Server momentum + LR are applied AFTER the DP noise (post-processing of
+    # the privatized aggregate) — do not move them before the noise.
+    momentum: 0.9
+    nesterov: false
+    server_lr: 1.0
+
+  # --- Client selection ---
+  # [REQUIRES CODE CHANGE C5] Under DP, federated.py FORCES method="uniform"
+  # (without replacement) and logs a warning: entropy/reputation weights are
+  # functions of the raw local data, so weighted selection (a) is itself a
+  # data-dependent mechanism with no sensitivity analysis, and (b) voids the
+  # subsampling amplification (Wang et al. 2019), which is proved for
+  # uniform/Poisson sampling. The accountant uses q = m/K at INTEGER RDP
+  # orders (the non-integer surrogate is not an upper bound).
+  # "entropy_weighted" applies only to robustness-only (DP-off) runs, where it
+  # is the paper's selection design.
+  client_selection:
+    method: "entropy_weighted"       # DP-off runs; forced to "uniform" under DP
+    temperature: 1.0
+    min_selected: 3
+
+  # --- Byzantine resilience ---
+  byzantine:
+    detection_enabled: true
+    max_byzantine_fraction: 0.3
+    detection_method: "spectral_filter"
+    spectral_components: 3
+    outlier_threshold: 2.5           # Modified-z threshold on the residual
+                                     # ORTHOGONAL to the top-k subspace, with
+                                     # the 0.6745 MAD consistency constant —
+                                     # update Section IV-C's text to match
+                                     # (it currently says "projected distance
+                                     # > 2.5 x MAD", which is a different rule).
+    reputation_enabled: true
+    reputation_initial: 1.0
+    reputation_decay: 0.95
+    reputation_recovery: 0.1
+    reputation_threshold: 0.3
+
+  # --- Gradient compression ---
+  compression:
+    enabled: true
+    method: "top_k"
+    compression_ratio: 0.1
+    error_feedback: true
+    # [REQUIRES CODE CHANGE C2] The vector a client TRANSMITS is re-clipped to
+    # the shared bound C after error feedback + top-k. Without this, the error
+    # buffer makes the transmitted norm unbounded and the server's z*C/m noise
+    # no longer covers the sensitivity (the DP guarantee is void).
+    post_compression_clip: true
+
+  communication:
+    measure_bytes: true
+    log_per_round: true
+
+
+# ======================
+# Section 7: Training
+# ======================
+training:
+  # --- Centralized ---
+  standard:
+    epochs: 100
+    batch_size: 512                  # Used only if a DataLoader is passed; the
+                                     # released experiments train FULL-GRAPH per
+                                     # step (one TNP application per epoch).
+    optimizer: "adamw"
+    learning_rate: 1.0e-3
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    scheduler: "cosine_warmup"
+    warmup_epochs: 5
+    warmup_start_lr: 1.0e-6
+    min_lr: 1.0e-6
+    early_stopping:
+      enabled: true
+      patience: 15
+      min_delta: 1.0e-4
+      monitor: "val_f1"
+      mode: "max"
+    gradient_clip_norm: 1.0          # Training stability only — never the DP scale
+    accumulation_steps: 1
+
+  # --- Federated ---
+  federated:
+    # [REQUIRES CODE CHANGE C7] null = FULL client subgraph (single batch per
+    # local epoch). This preserves intra-organization structure under the
+    # ownership partition AND makes composition_steps = rounds x local_epochs
+    # exact. If Bitcoin-L does not fit (up to ~2M nodes per client at K=10),
+    # set an integer node-batch size here — composition_steps then scales
+    # automatically with the true batch count (C7); do NOT leave the previous
+    # 100000 value, which silently doubled-to-20x the un-accounted steps on
+    # the real datasets.
+    local_batch_size: null
+    local_optimizer: "sgd"
+    local_lr: 1.0e-3
+    local_momentum: 0.9
+    local_weight_decay: 1.0e-4
+    local_gradient_clip_norm: 1.0    # Stability only
+    fedprox_mu: 0.0                  # 0 = FedAvg; >0 = FedProx (comparison)
+
+  loss:
+    type: "focal"
+    focal_gamma: 2.0
+    focal_alpha: 0.75
+    label_smoothing: 0.0
+
+  seed: 42
+  deterministic: true
+  benchmark: false
+  num_seeds: 5
+  seeds: [42, 123, 456, 789, 1024]
+
+
+# ======================
+# Section 8: Evaluation
+# ======================
+evaluation:
+  metrics: ["f1", "auc_roc", "precision", "recall", "ap", "specificity"]
+  primary_metric: "f1"
+
+  confidence_level: 0.95
+  ci_method: "bootstrap"
+  bootstrap_iterations: 1000
+
+  # [REQUIRES CODE CHANGE C12] Protocol: the decision threshold is selected on
+  # the VALIDATION split and FROZEN before touching the test split. Tuning it
+  # on the evaluated split (previous behaviour) inflates test F1 and is a
+  # metric-validity flaw a reviewer can detect from the code.
+  threshold_search: "optimal_f1"     # "optimal_f1" | "fixed_0.5" | "youden"
+
+  significance:
+    test: "paired_t"
+    correction: "bonferroni"
+    alpha: 0.05
+
+  report_per_dataset: true
+  report_per_class: true             # Reviewer 3 D5
+  report_confusion_matrix: true
+
+
+# =======================================
+# Section 9: Temporal Graph Engine
+# (Infrastructure — NOT a contribution)
+# =======================================
+engine:
+  temporal_index:
+    type: "btree"
+    max_entries_per_node: 256
+    cache_size: 50_000
+
+  sharding:
+    enabled: true
+    threshold_edges: 50_000_000
+    num_shards: 4
+    strategy: "temporal_hash"
+    rebalance_interval: 1000
+
+  streaming:
+    buffer_size: 10_000
+    backpressure_threshold: 0.9
+    window_size_seconds: 3600
+    slide_interval_seconds: 300
+
+  patterns:
+    fan_out:      {min_targets: 5,  max_time_window: 600}
+    fan_in:       {min_sources: 5,  max_time_window: 600}
+    circular_flow: {max_hops: 5,    max_time_window: 86400}
+    rapid_succession: {min_transactions: 10, max_time_window: 60}
+
+  query:
+    timeout_seconds: 5.0
+    max_memory_mb: 2048
+    parallel_workers: 4
+    cache_enabled: true
+    cache_size: 10_000
+    cache_ttl_seconds: 300
+
+
+# =================================
+# Section 10: Baseline Models
+# =================================
+baselines:
+  shared:
+    hidden_dim: 256                  # Matched to TEMPURA for fairness (R2 D5)
+    num_layers: 3
+    dropout: 0.15
+    epochs: 100
+    batch_size: 512
+    learning_rate: 1.0e-3
+    optimizer: "adamw"
+    weight_decay: 1.0e-4
+
+  tgn:
+    memory_dim: 256
+    time_dim: 64
+    embedding_module: "graph_attention"
+    message_function: "mlp"
+    aggregator: "last"
+    memory_updater: "gru"
+    num_heads: 4
+
+  tgat:
+    num_heads: 4
+    time_encoding_dim: 64
+    num_layers: 3
+
+  gcn:       {type: "gcn", num_layers: 3}
+  gat:       {type: "gat", num_heads: 4, num_layers: 3}
+  graphsage: {type: "graphsage", aggregator: "mean", num_layers: 3}
+
+  fedgraph:
+    sampling_strategy: "intelligent"
+    cross_client_convolution: true
+    communication_rounds: 50
+
+  # Hybrid baselines isolating each contribution (R2 D5).
+  hybrid:
+    fedgraph_temporal:
+      description: "FedGraph + temporal edge features"
+      federation: "fedgraph"
+      temporal: "manual_features"
+    tgn_federated:
+      description: "TGN + FedAvg federation"
+      model: "tgn"
+      federation: "fedavg"
+    tgat_federated:
+      description: "TGAT + FedAvg federation"
+      model: "tgat"
+      federation: "fedavg"
+    gnn_dp:
+      description: "Standard GCN + standard Gaussian DP"
+      model: "gcn"
+      privacy: "standard_gaussian"
+      epsilon: 1.0
+    fedavg_gnn:
+      description: "FedAvg + TEMPURA GNN (no PRFGA)"
+      model: "tempura"
+      federation: "fedavg"
+
+
+# ==============================
+# Section 11: Experiments
+# ==============================
+experiments:
+  output_dir: "results"
+  checkpoint_dir: "results/checkpoints"
+  figures_dir: "results/figures"
+  tables_dir: "results/tables"
+  logs_dir: "results/logs"
+
+  figures:
+    format: "pdf"
+    dpi: 300
+    font_family: "serif"
+    font_size: 12
+    title_size: 14
+    label_size: 12
+    tick_size: 10
+    legend_size: 10
+    line_width: 1.5
+    marker_size: 6
+    figsize_single: [4.5, 3.5]
+    figsize_double: [9.0, 3.5]
+    figsize_square: [4.5, 4.5]
+    colors:
+      tempura: "#2196F3"
+      baseline_1: "#FF5722"
+      baseline_2: "#4CAF50"
+      baseline_3: "#9C27B0"
+      baseline_4: "#FF9800"
+      baseline_5: "#607D8B"
+      baseline_6: "#795548"
+      ablation: "#E91E63"
+      highlight: "#F44336"
+    latex_tables: true
+    latex_booktabs: true
+    latex_precision: 2
+
+  # --- Experiment 1: Standard centralized training ---
+  standard_training:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    methods: ["tempura", "tgn", "tgat", "gcn", "gat", "graphsage"]
+
+  # --- Experiment 2: Federated learning ---
+  federated_learning:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    methods: ["tempura", "fedavg_gnn", "fedgraph_temporal",
+              "tgn_federated", "tgat_federated"]
+    rounds: 50
+    report_interval: 5
+
+  # --- Experiment 3: Privacy-accuracy tradeoff ---
+  # EXPECTATION SETTING (write the paper around this, do not fight it): with
+  # the corrected composed accounting, the per-step TNP multiplier at
+  # (eps=1, delta=1e-5, T~=150) is nu ~= 60, i.e., per-coordinate embedding
+  # noise of ~5x10^2 .. 3x10^3 on O(1) activations, and the federated
+  # combined multiplier at K=10 is z ~= 33. Small-epsilon points will sit near
+  # chance F1 — that IS the honest curve for this mechanism class at this
+  # federation size; present it as the price of a real guarantee, emphasize
+  # the TNP-vs-global GAP (the contribution) rather than absolute F1, and lead
+  # with the larger-epsilon / epsilon=inf operating points for utility claims.
+  privacy_analysis:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m"]
+    epsilon_values: [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, "inf"]
+    compare_mechanisms: ["tnp", "standard_gaussian"]
+    # Centralized sweep: TNP applies once per full-graph epoch, so with C7 the
+    # composition count is exact (= epochs) and the reported epsilon is tight.
+
+  # --- Experiment 4: Ablation study ---
+  ablation:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    configurations:
+      full: "TEMPURA (full)"
+      no_tnp: "w/o TNP (standard Gaussian DP)"
+      no_prfga: "w/o PRFGA (FedAvg aggregation)"
+      no_temporal_attention: "w/o multi-scale temporal attention"
+      no_discrepancy: "w/o discrepancy message passing"
+      no_temporal_and_discrepancy: "w/o both (standard GCN layers)"
+      no_compression: "w/o gradient compression"
+
+  # --- Experiment 5: Federation-size scaling (Reviewer 1) ---
+  scalability:
+    enabled: true
+    datasets: ["ethereum_s", "bitcoin_m"]
+    client_counts: [5, 10, 20, 50, 100]
+    fixed_rounds: 50
+
+  # --- Experiment 6: Streaming evaluation ---
+  streaming:
+    enabled: true
+    datasets: ["ethereum_s", "bitcoin_m"]
+    simulation_hours: 24
+    window_minutes: 60
+    slide_minutes: 5
+    warmup_hours: 1
+
+  # --- Experiment 7: Fair baseline comparison (Reviewer 2 D5) ---
+  baseline_comparison:
+    enabled: true
+    datasets: ["ethereum_s", "ethereum_p", "bitcoin_m", "bitcoin_l"]
+    methods:
+      - {name: "TEMPURA",            type: "tempura_full"}
+      - {name: "FedGraph+Temp",      type: "fedgraph_temporal",
+         description: "FedGraph with temporal edge features"}
+      - {name: "TGN+FedAvg",         type: "tgn_federated",
+         description: "TGN model with FedAvg aggregation"}
+      - {name: "TGAT+FedAvg",        type: "tgat_federated",
+         description: "TGAT model with FedAvg aggregation"}
+      - {name: "GCN+DP",             type: "gnn_dp",
+         description: "Standard GCN with Gaussian DP"}
+      - {name: "FedAvg+TEMPURA-GNN", type: "fedavg_gnn",
+         description: "Our GNN with naive FedAvg (no PRFGA)"}
+    fixed_epsilon: 1.0
+    statistical_test: true
+
+  # --- Experiment 8: Byzantine resilience ---
+  # Robustness-only protocol: DP noise is DISABLED in these runs so the
+  # aggregator comparison is not confounded by privacy noise (and adaptive
+  # trimming is therefore active here; see aggregation.freeze_trimming_under_dp).
+  byzantine_analysis:
+    enabled: true
+    datasets: ["ethereum_s", "bitcoin_m"]
+    byzantine_fractions: [0.0, 0.1, 0.2, 0.3, 0.4]
+    attack_types:
+      sign_flip:
+        description: "Flip gradient signs"
+        scale: 1.0
+      gaussian_noise:
+        description: "Add large Gaussian noise to gradients"
+        noise_std: 10.0
+      label_flip:
+        description: "Flip fraud/legitimate labels in local training"
+        flip_ratio: 1.0
+      scaled_negative_mean:
+        description: "Scaled negative-mean update"
+      inner_product_manipulation:
+        description: "Legacy alias of scaled_negative_mean (Fang et al. 2020)"
+      alie:
+        description: "A Little Is Enough (Baruch et al., NeurIPS 2019)"
+      min_max:
+        description: "AGR-tailored min-max (Shejwalkar & Houmansadr, NDSS 2021)"
+      min_sum:
+        description: "AGR-tailored min-sum (Shejwalkar & Houmansadr, NDSS 2021)"
+    aggregation_methods:
+      - "prfga"
+      - "fedavg"
+      - "krum"
+      - "multi_krum"
+      - "coordinate_median"
+      - "trimmed_mean_fixed"
+
+
+# ============================
+# Section 12: Logging
+# ============================
+logging:
+  level: "INFO"
+  console: true
+  file: true
+  log_file: "results/logs/tempura.log"
+
+  tensorboard:
+    enabled: true
+    log_dir: "results/tensorboard"
+    log_histograms: false
+    log_embeddings: false
+
+  wandb:
+    enabled: false
+    project: "tempura"
+    entity: null
+
+  log_interval: 50
+  val_interval: 1
+  checkpoint_interval: 5
+
+  monitor_gpu: true
+  monitor_interval: 30
+
+  log_privacy_budget: true
+  log_gradient_norms: true
+  log_aggregation_stats: true
